@@ -162,7 +162,7 @@ body.dark .toast{background:#F1F5F9;color:#0F172A}
 <header>
   <div class="top">
     <h1 id="title">My Budget</h1>
-    <button class="icon-btn" id="todayBtn" title="This month">📅</button>
+    <div style="display:flex;gap:8px"><button class="icon-btn hidden" id="syncBtn" title="Sync">☁️</button><button class="icon-btn" id="todayBtn" title="This month">📅</button></div>
   </div>
   <div class="month">
     <button id="prevM">‹</button>
@@ -196,23 +196,200 @@ const Store = {
 const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2,7);
 const PALETTE = ['#4F46E5','#E11D48','#059669','#D97706','#0EA5E9','#9333EA','#DB2777','#65A30D','#0891B2','#EA580C','#7C3AED','#16A34A','#CA8A04','#2563EB','#BE123C','#0D9488','#C026D3','#4D7C0F'];
 
+const slug = n => n.toLowerCase().replace(/[^a-z0-9]+/g,'_');
 function defaults(){
   const cats = [
     ['🏡','House rent'],['💡','House Power'],['🏎️','Car Gas'],['📶','House Internet'],['🍉','House groceries'],
     ['🚹','Karam Dept'],['👧🏼','Lana\u2019s Garden'],['🚺','Teeba\u2019s Dept'],['📳','Phone Bills'],['🚹','Hussam'],
     ['⚡','Generator'],['🛣️','Out With Family'],['🏷️','Savings'],['👬','With Friends']
-  ].map(([emoji,name],i)=>({id:uid()+i, emoji, name, budget:0, color:PALETTE[i%PALETTE.length]}));
+  ].map(([emoji,name],i)=>({id:'c_'+slug(name), emoji, name, budget:0, color:PALETTE[i%PALETTE.length]}));
   return {
     version:1, currency:'IQD', decimals:0, dark:false,
     categories:cats,
-    sources:[['💼','Salary'],['🧰','Side Job'],['🎁','Gift'],['💵','Other Income']].map(([emoji,name],i)=>({id:'s'+uid()+i,emoji,name})),
-    methods:[['💵','Cash'],['💳','Card'],['🏦','Bank Transfer']].map(([emoji,name],i)=>({id:'m'+uid()+i,emoji,name})),
+    sources:[['💼','Salary'],['🧰','Side Job'],['🎁','Gift'],['💵','Other Income']].map(([emoji,name])=>({id:'s_'+slug(name),emoji,name})),
+    methods:[['💵','Cash'],['💳','Card'],['🏦','Bank Transfer']].map(([emoji,name])=>({id:'m_'+slug(name),emoji,name})),
     tx:[], recurring:[]
   };
 }
 
 let D = Store.load() || defaults();
-const save = () => Store.save(D);
+
+/* ================= account & sync (Firebase Auth + Firestore, via REST) =================
+   Fill in apiKey + projectId from your Firebase project to enable sync for everyone. */
+const FIREBASE = { apiKey: '', projectId: '' };
+const COLLS = ['tx','categories','sources','methods','recurring'];
+const SETTING_KEYS = ['currency','decimals'];
+const LOCAL_ONLY = ['account','dark','fb'];
+const EMU = window.__FB_EMU; // only set by the automated tests
+const fbCfg = () => EMU ? EMU : (D.fb && D.fb.apiKey) ? D.fb : FIREBASE;
+const syncReady = () => !!(fbCfg().apiKey && fbCfg().projectId);
+const AUTH_URL = () => (EMU ? EMU.auth + '/identitytoolkit.googleapis.com' : 'https://identitytoolkit.googleapis.com') + '/v1/accounts:';
+const TOKEN_URL = () => (EMU ? EMU.auth + '/securetoken.googleapis.com' : 'https://securetoken.googleapis.com') + '/v1/token';
+const DOC_URL = uid => (EMU ? EMU.firestore : 'https://firestore.googleapis.com') + '/v1/projects/' + fbCfg().projectId + '/databases/(default)/documents/budgets/' + uid;
+
+function itemKey(o){ const {u, ...rest} = o; return JSON.stringify(rest); }
+function snap(d){
+  const s = {};
+  for(const c of COLLS){ for(const it of d[c]||[]) s[c+':'+it.id] = itemKey(it); s['order:'+c] = (d[c]||[]).map(x=>x.id).join(','); }
+  s.settings = JSON.stringify(SETTING_KEYS.map(k=>d[k]));
+  return s;
+}
+let lastSnap = snap(D);
+// Marks what changed since the last save with a time, so two phones can be merged item by item.
+function stampChanges(){
+  const now = Date.now(); D.deleted = D.deleted||{}; D.orderU = D.orderU||{};
+  const seen = {};
+  for(const c of COLLS){
+    for(const it of D[c]){ const k=c+':'+it.id, v=itemKey(it); seen[k]=1; if(lastSnap[k]!==v){ it.u=now; delete D.deleted[it.id]; } }
+    if(lastSnap['order:'+c] !== D[c].map(x=>x.id).join(',')) D.orderU[c] = now;
+  }
+  for(const k in lastSnap){ if(k.startsWith('order:') || k==='settings' || seen[k]) continue; D.deleted[k.slice(k.indexOf(':')+1)] = now; }
+  if(lastSnap.settings !== JSON.stringify(SETTING_KEYS.map(k=>D[k]))) D.settingsU = now;
+  lastSnap = snap(D);
+}
+function save(){ stampChanges(); Store.save(D); scheduleSync(); }
+function saveRaw(){ lastSnap = snap(D); Store.save(D); }
+function shared(d){ const o = {...d}; LOCAL_ONLY.forEach(k=>delete o[k]); return o; }
+
+// Combine two copies: newest version of each item wins, deletions win over older edits.
+function mergeData(a, b){
+  const out = {...a}, del = {...(a.deleted||{})};
+  for(const [id,t] of Object.entries(b.deleted||{})) if(!(del[id] >= t)) del[id] = t;
+  out.deleted = del; out.orderU = {...(a.orderU||{})};
+  for(const c of COLLS){
+    const A = a[c]||[], B = b[c]||[], map = new Map();
+    for(const it of [...A, ...B]){ const ex = map.get(it.id); if(!ex || (it.u||0) > (ex.u||0)) map.set(it.id, it); }
+    for(const [id,it] of [...map]) if(del[id] !== undefined && del[id] >= (it.u||0)) map.delete(id);
+    const bFirst = ((b.orderU||{})[c]||0) > ((a.orderU||{})[c]||0);
+    const ids = [], seen = new Set();
+    for(const it of (bFirst ? [...B, ...A] : [...A, ...B])) if(map.has(it.id) && !seen.has(it.id)){ seen.add(it.id); ids.push(it.id); }
+    out[c] = ids.map(id => map.get(id));
+    out.orderU[c] = Math.max((a.orderU||{})[c]||0, (b.orderU||{})[c]||0);
+  }
+  if((b.settingsU||0) > (a.settingsU||0)){ SETTING_KEYS.forEach(k => out[k] = b[k]); out.settingsU = b.settingsU; }
+  return out;
+}
+// When joining an account, reuse the account's categories that have the same name as this phone's.
+function adoptByName(local, remote){
+  const remap = {};
+  for(const c of ['categories','sources','methods']){
+    const byName = new Map((remote[c]||[]).map(x => [x.name.trim().toLowerCase(), x.id]));
+    local[c] = local[c].filter(x => { const rid = byName.get(x.name.trim().toLowerCase()); if(rid && rid !== x.id){ remap[x.id] = rid; return false; } return true; });
+  }
+  for(const t of [...local.tx, ...local.recurring]){ if(remap[t.refId]) t.refId = remap[t.refId]; if(remap[t.methodId]) t.methodId = remap[t.methodId]; }
+}
+
+const SYNC = { state:'off', msg:'', last:0, busy:false, again:false, timer:null };
+const AUTH_ERRORS = { EMAIL_EXISTS:'An account with this email already exists. Tap “Sign in” instead.', EMAIL_NOT_FOUND:'No account with this email. Tap “Create account”.',
+  INVALID_PASSWORD:'Wrong password.', INVALID_LOGIN_CREDENTIALS:'Wrong email or password.', INVALID_EMAIL:'That email address doesn’t look right.',
+  MISSING_PASSWORD:'Please enter a password.', WEAK_PASSWORD:'Password must be at least 6 characters.', TOO_MANY_ATTEMPTS_TRY_LATER:'Too many attempts. Please wait a few minutes.',
+  USER_DISABLED:'This account has been disabled.', OPERATION_NOT_ALLOWED:'Email sign-in is not turned on in the Firebase project yet.' };
+async function postJSON(url, body){
+  let r; try{ r = await fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)}); }catch(e){ throw new Error('No internet connection'); }
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ const code = ((j.error && j.error.message) || 'ERROR').split(' ')[0].split(':')[0]; throw new Error(AUTH_ERRORS[code] || code); }
+  return j;
+}
+async function authCall(kind, body){
+  const j = await postJSON(AUTH_URL() + kind + '?key=' + fbCfg().apiKey, body);
+  return { email:j.email || body.email, uid:j.localId, idToken:j.idToken, refreshToken:j.refreshToken, exp:Date.now() + (+j.expiresIn||3600)*1000 };
+}
+async function idToken(){
+  const a = D.account;
+  if(Date.now() < a.exp - 120000) return a.idToken;
+  let r; try{ r = await fetch(TOKEN_URL() + '?key=' + fbCfg().apiKey, {method:'POST', headers:{'Content-Type':'application/x-www-form-urlencoded'}, body:'grant_type=refresh_token&refresh_token=' + encodeURIComponent(a.refreshToken)}); }
+  catch(e){ throw new Error('offline'); }
+  const j = await r.json().catch(()=>({}));
+  if(!r.ok){ const err = new Error('Please sign in again'); err.signout = true; throw err; }
+  Object.assign(a, {idToken:j.id_token, refreshToken:j.refresh_token, exp:Date.now() + (+j.expires_in||3600)*1000});
+  Store.save(D);
+  return a.idToken;
+}
+async function getRemote(){
+  let r; try{ r = await fetch(DOC_URL(D.account.uid), {headers:{Authorization:'Bearer ' + await idToken()}}); }catch(e){ if(e.signout) throw e; throw new Error('offline'); }
+  if(r.status === 404) return null;
+  if(!r.ok) throw new Error(r.status === 403 ? 'Server refused access (check Firestore rules)' : 'Server error ' + r.status);
+  const j = await r.json(); const raw = j.fields && j.fields.data && j.fields.data.stringValue;
+  return raw ? {raw, data:JSON.parse(raw), updateTime:j.updateTime} : null;
+}
+async function putRemote(raw, updateTime){
+  // A commit with a precondition: only write if nobody else wrote since we read it.
+  const name = 'projects/' + fbCfg().projectId + '/databases/(default)/documents/budgets/' + D.account.uid;
+  const write = {update:{name, fields:{data:{stringValue:raw}, updatedAt:{integerValue:String(Date.now())}, app:{stringValue:'My Budget'}}},
+                 currentDocument: updateTime ? {updateTime} : {exists:false}};
+  const url = (EMU ? EMU.firestore : 'https://firestore.googleapis.com') + '/v1/projects/' + fbCfg().projectId + '/databases/(default)/documents:commit';
+  let r; try{ r = await fetch(url, {method:'POST', headers:{Authorization:'Bearer ' + await idToken(), 'Content-Type':'application/json'}, body:JSON.stringify({writes:[write]})}); }
+  catch(e){ if(e.signout) throw e; throw new Error('offline'); }
+  if(r.ok) return true;
+  if(r.status === 400 || r.status === 404 || r.status === 409) return false; // someone else wrote first: pull again
+  throw new Error(r.status === 403 ? 'Server refused access (check Firestore rules)' : 'Server error ' + r.status);
+}
+function setSync(state, msg=''){
+  SYNC.state = state; SYNC.msg = msg;
+  const b = document.getElementById('syncBtn');
+  if(b){ b.classList.toggle('hidden', !D.account); b.textContent = {busy:'🔄', ok:'☁️', offline:'📴', error:'⚠️'}[state] || '☁️'; }
+  const s = document.getElementById('syncStatus'); if(s) s.innerHTML = syncStatusText();
+}
+function syncStatusText(){
+  if(SYNC.state === 'busy') return 'Syncing…';
+  if(SYNC.state === 'offline') return '📴 Offline — changes are saved and will sync when you’re back online';
+  if(SYNC.state === 'error') return '⚠️ ' + esc(SYNC.msg);
+  if(!SYNC.last) return 'Not synced yet';
+  const s = Math.round((Date.now() - SYNC.last)/1000);
+  return '✓ Synced ' + (s < 60 ? 'just now' : s < 3600 ? Math.round(s/60) + ' min ago' : new Date(SYNC.last).toLocaleString());
+}
+function scheduleSync(delay=1500){ if(!D.account) return; clearTimeout(SYNC.timer); SYNC.timer = setTimeout(syncNow, delay); }
+async function syncNow(){
+  if(!D.account || !syncReady()) return;
+  if(SYNC.busy){ SYNC.again = true; return; }
+  SYNC.busy = true; setSync('busy');
+  const before = JSON.stringify(shared(D));
+  try{
+    for(let attempt = 0; attempt < 4; attempt++){
+      const remote = await getRemote();
+      if(remote) D = Object.assign(mergeData(shared(D), remote.data), {account:D.account, dark:D.dark, fb:D.fb});
+      saveRaw();
+      const raw = JSON.stringify(shared(D));
+      if(remote && remote.raw === raw) break;
+      if(await putRemote(raw, remote && remote.updateTime)) break;
+    }
+    SYNC.last = Date.now(); setSync('ok');
+    if(JSON.stringify(shared(D)) !== before){ runRecurring(true); render(); }
+  }catch(e){
+    if(e.signout){ D.account = null; saveRaw(); render(); toast('Signed out — please sign in again to sync'); setSync('off'); }
+    else setSync(e.message === 'offline' ? 'offline' : 'error', e.message);
+  }finally{
+    SYNC.busy = false;
+    if(SYNC.again){ SYNC.again = false; scheduleSync(300); }
+  }
+}
+// After signing in on this phone: decide what to do with data already on it.
+async function joinAccount(acc){
+  D.account = acc; saveRaw(); setSync('busy');
+  let remote;
+  try{ remote = await getRemote(); }catch(e){ setSync(e.message==='offline'?'offline':'error', e.message); render(); return; }
+  const hasLocal = D.tx.length > 0;
+  if(remote && !hasLocal){
+    D = Object.assign(remote.data, {account:D.account, dark:D.dark, fb:D.fb}); saveRaw();
+    toast('✓ Signed in — your data is here');
+  } else if(remote && hasLocal){
+    const choice = await new Promise(res => {
+      const o = openModal(`<h2>This account already has data</h2><p>This phone also has ${D.tx.length} transactions. What should we do?</p>
+        <button class="btn" data-c="merge">🔀 Combine both</button><p style="font-size:12.5px">Keeps everything from this phone and the account. Categories with the same name are joined.</p>
+        <button class="btn ghost" data-c="replace">☁️ Use the account’s data</button><p style="font-size:12.5px">Replaces what’s on this phone with the account’s data.</p>`, {center:true, onClose:()=>res('merge')});
+      o.querySelectorAll('[data-c]').forEach(b => b.onclick = () => { modals.pop(); o.remove(); res(b.dataset.c); });
+    });
+    if(choice === 'replace'){ D = Object.assign(remote.data, {account:D.account, dark:D.dark, fb:D.fb}); saveRaw(); }
+    else { adoptByName(D, remote.data); save(); }
+    toast('✓ Signed in');
+  } else {
+    save(); toast('✓ Account ready — this phone’s data is now backed up');
+  }
+  SYNC.busy = false; await syncNow(); render();
+}
+setInterval(() => { if(D.account && !document.hidden) syncNow(); }, 30000);
+document.addEventListener('visibilitychange', () => { if(!document.hidden) scheduleSync(200); });
+window.addEventListener('online', () => scheduleSync(200));
 
 /* ================= helpers ================= */
 const pad = n => String(n).padStart(2,'0');
@@ -244,7 +421,7 @@ function calc(expr){
 }
 
 /* ================= recurring ================= */
-function runRecurring(){
+function runRecurring(quiet){
   const cur = curMonth(), today = todayStr(); let added = 0;
   for(const r of D.recurring){
     if(r.paused) continue;
@@ -252,11 +429,11 @@ function runRecurring(){
     while(m <= cur){
       const date = m+'-'+pad(Math.min(r.day, daysIn(m)));
       if(date > today) break;
-      D.tx.push({id:uid(), type:r.type, amount:r.amount, refId:r.refId, methodId:r.methodId, date, note:r.note, recId:r.id});
+      if(!D.tx.some(t=>t.id===r.id+'_'+m)) D.tx.push({id:r.id+'_'+m, type:r.type, amount:r.amount, refId:r.refId, methodId:r.methodId, date, note:r.note, recId:r.id});
       r.last = m; m = addMonths(m,1); added++;
     }
   }
-  if(added){ save(); setTimeout(()=>toast('🔁 Added '+added+' recurring item'+(added>1?'s':'')),400); }
+  if(added){ save(); if(!quiet) setTimeout(()=>toast('🔁 Added '+added+' recurring item'+(added>1?'s':'')),400); }
 }
 
 /* ================= state ================= */
@@ -441,9 +618,22 @@ function renderCats(){
   return h;
 }
 
+function accountCard(){
+  if(!syncReady()) return `<div class="card"><h3>☁️ Account & sync</h3><p style="color:var(--muted);font-size:13.5px;margin:0 0 10px">Sync between phones isn’t switched on in this version yet.</p><button class="btn ghost sm" id="fbSetup">Server settings</button></div>`;
+  if(D.account) return `<div class="card"><h3>☁️ Account & sync</h3>
+    <div class="set-row"><div style="min-width:0"><div class="t" style="overflow:hidden;text-overflow:ellipsis">${esc(D.account.email)}</div><div class="d" id="syncStatus">${syncStatusText()}</div></div><button class="btn ghost sm" id="syncGo">Sync now</button></div>
+    <p style="font-size:12.5px;color:var(--muted)">Sign in with this email on your other phones — everything stays in sync automatically.</p>
+    <div class="row2"><button class="btn ghost sm" id="signOut" style="width:100%">Sign out</button></div></div>`;
+  return `<div class="card"><h3>☁️ Account & sync</h3>
+    <p style="color:var(--muted);font-size:13.5px;margin:0 0 4px">Sign in with the same email on all your phones (Android & iPhone) to keep them in sync.</p>
+    <label class="f">Email</label><input class="in" id="aEmail" type="email" autocomplete="email" autocapitalize="off" placeholder="you@example.com">
+    <label class="f">Password</label><input class="in" id="aPass" type="password" autocomplete="current-password" placeholder="At least 6 characters">
+    <div class="row2"><button class="btn" id="aIn">Sign in</button><button class="btn ghost" id="aUp">Create account</button></div>
+    <p style="text-align:center;margin:12px 0 0"><button style="color:var(--primary);font-size:13.5px;font-weight:600" id="aForgot">Forgot password?</button></p></div>`;
+}
 function renderSettings(){
   const n = D.tx.length;
-  return `<div class="card"><h3>General</h3>
+  return accountCard() + `<div class="card"><h3>General</h3>
     <div class="set-row"><div><div class="t">Currency</div><div class="d">Shown after every amount</div></div><button class="btn ghost sm" id="setCur">${esc(D.currency)} ✎</button></div>
     <div class="set-row"><div><div class="t">Decimal places</div><div class="d">0 for IQD, 2 for USD</div></div><select class="in" id="setDec" style="width:80px;padding:8px 26px 8px 12px">${[0,1,2].map(v=>`<option ${D.decimals===v?'selected':''}>${v}</option>`).join('')}</select></div>
     <div class="set-row"><div><div class="t">Dark mode</div><div class="d">Easier on the eyes at night</div></div><label class="switch"><input type="checkbox" id="setDark" ${D.dark?'checked':''}><i></i></label></div>
@@ -459,7 +649,7 @@ function renderSettings(){
     <div class="set-row"><div><div class="t">Delete ${monthName(viewMonth)}'s transactions</div></div><button class="btn danger sm" id="clrMonth">Delete</button></div>
     <div class="set-row"><div><div class="t">Reset app</div><div class="d">Erase everything and start over</div></div><button class="btn danger sm" id="reset">Reset</button></div>
   </div>
-  <p style="text-align:center;color:var(--muted);font-size:12px">My Budget v1.0 · Your data stays on this phone.</p>`;
+  <p style="text-align:center;color:var(--muted);font-size:12px">My Budget v1.1 · Your data stays on this phone.</p>`;
 }
 
 /* ================= modal system ================= */
@@ -649,7 +839,7 @@ function importData(text){
   let d; try{ d = JSON.parse(text); }catch(e){ return toast('That file is not a valid backup'); }
   if(!d || !Array.isArray(d.tx) || !Array.isArray(d.categories)) return toast('That file is not a valid backup');
   confirmBox('Restore backup?', 'This replaces your current data with '+d.tx.length+' transactions from the backup.', 'Restore', false).then(ok=>{
-    if(!ok) return; D = Object.assign(defaults(), d); save(); render(); toast('Backup restored ✓'); });
+    if(!ok) return; D = Object.assign(defaults(), shared(d), {account:D.account, dark:D.dark, fb:D.fb}); save(); render(); toast('Backup restored ✓'); });
 }
 
 /* ================= events ================= */
@@ -678,17 +868,37 @@ function bindMain(){
     $('#setCur').onclick=()=>{ const o=openModal(`<h2>Currency</h2><input class="in" id="cIn" value="${esc(D.currency)}" maxlength="6"><div class="chips">${['IQD','USD','$','€','EUR','SAR','AED','TRY','JOD','د.ع'].map(c=>`<button data-c="${c}">${c}</button>`).join('')}</div><button class="btn" id="cSave">Save</button>`);
       o.querySelectorAll('[data-c]').forEach(b=>b.onclick=()=>o.querySelector('#cIn').value=b.dataset.c);
       o.querySelector('#cSave').onclick=()=>{ D.currency=o.querySelector('#cIn').value.trim()||'IQD'; save(); closeModal(); render(); }; };
-    $('#bkSave').onclick=()=>saveText('budget-backup-'+stamp()+'.json', JSON.stringify(D), 'application/json');
-    $('#bkShare').onclick=()=>{ const s=JSON.stringify(D); if(HAS_NATIVE) Android.shareText('My Budget backup '+stamp(), s); else if(IOS_NATIVE) iosPost({action:'share', name:'budget-backup-'+stamp()+'.json', text:s}); else if(navigator.share) navigator.share({title:'My Budget backup '+stamp(), text:s}).catch(()=>{}); else navigator.clipboard&&navigator.clipboard.writeText(s).then(()=>toast('Copied')); };
+    $('#bkSave').onclick=()=>saveText('budget-backup-'+stamp()+'.json', JSON.stringify(shared(D)), 'application/json');
+    $('#bkShare').onclick=()=>{ const s=JSON.stringify(shared(D)); if(HAS_NATIVE) Android.shareText('My Budget backup '+stamp(), s); else if(IOS_NATIVE) iosPost({action:'share', name:'budget-backup-'+stamp()+'.json', text:s}); else if(navigator.share) navigator.share({title:'My Budget backup '+stamp(), text:s}).catch(()=>{}); else navigator.clipboard&&navigator.clipboard.writeText(s).then(()=>toast('Copied')); };
     $('#bkLoad').onclick=()=>{ const o=openModal(`<h2>Restore backup</h2><p>Pick a backup <b>.json</b> file, or paste the backup text below.</p><button class="btn ghost" id="pick">📁 Choose file</button><label class="f">…or paste backup text</label><textarea class="in" id="paste" rows="4"></textarea><button class="btn" id="go">Restore pasted text</button>`);
       o.querySelector('#pick').onclick=()=>{ closeModal(); $('#fileIn').click(); };
       o.querySelector('#go').onclick=()=>{ const v=o.querySelector('#paste').value.trim(); if(!v) return toast('Paste the backup text first'); closeModal(); importData(v); }; };
     $('#csvMonth').onclick=()=>saveText('budget-'+viewMonth+'.csv', toCSV(monthTx()), 'text/csv');
     $('#csvAll').onclick=()=>saveText('budget-all-'+stamp()+'.csv', toCSV(D.tx), 'text/csv');
     $('#clrMonth').onclick=async()=>{ const c=monthTx().length; if(!c) return toast('No transactions this month'); if(await confirmBox('Delete '+c+' transactions?','All of '+monthName(viewMonth)+' will be removed.')){ D.tx=D.tx.filter(t=>monthOf(t.date)!==viewMonth); save(); render(); toast('Deleted'); } };
-    $('#reset').onclick=async()=>{ if(await confirmBox('Reset everything?','All transactions, categories and settings will be erased. Save a backup first if you need it.','Erase all')){ D=defaults(); save(); tab='home'; render(); toast('App reset'); } };
+    $('#reset').onclick=async()=>{ if(await confirmBox('Reset this phone?', D.account ? 'This phone will be signed out and its data erased. Your account and other phones are not affected.' : 'All transactions, categories and settings will be erased. Save a backup first if you need it.','Erase all')){ D=defaults(); saveRaw(); setSync('off'); tab='home'; render(); toast('App reset'); } };
+    bindAccount();
   }
 }
+function bindAccount(){
+  const q = id => document.getElementById(id);
+  if(q('fbSetup')) q('fbSetup').onclick = () => { const c = fbCfg(); const o = openModal(`<h2>Server settings</h2><p>From your Firebase project → Project settings → Your apps.</p>
+      <label class="f">apiKey</label><input class="in" id="fK" value="${esc(c.apiKey)}" autocapitalize="off"><label class="f">projectId</label><input class="in" id="fP" value="${esc(c.projectId)}" autocapitalize="off"><button class="btn" id="fS">Save</button>`);
+    o.querySelector('#fS').onclick = () => { D.fb = {apiKey:o.querySelector('#fK').value.trim(), projectId:o.querySelector('#fP').value.trim()}; saveRaw(); closeModal(); render(); }; };
+  async function go(kind){
+    const email = q('aEmail').value.trim(), password = q('aPass').value;
+    if(!email || !password) return toast('Enter your email and password');
+    const btns = [q('aIn'), q('aUp')]; btns.forEach(b => b.disabled = true); const old = q(kind==='signUp'?'aUp':'aIn').textContent; q(kind==='signUp'?'aUp':'aIn').textContent = '…';
+    try{ const acc = await authCall(kind==='signUp' ? 'signUp' : 'signInWithPassword', {email, password, returnSecureToken:true}); await joinAccount(acc); }
+    catch(e){ toast(e.message); btns.forEach(b => b.disabled = false); q(kind==='signUp'?'aUp':'aIn').textContent = old; }
+  }
+  if(q('aIn')){ q('aIn').onclick = () => go('signIn'); q('aUp').onclick = () => go('signUp');
+    q('aForgot').onclick = async () => { const email = q('aEmail').value.trim(); if(!email) return toast('Type your email first, then tap “Forgot password?”');
+      try{ await postJSON(AUTH_URL() + 'sendOobCode?key=' + fbCfg().apiKey, {requestType:'PASSWORD_RESET', email}); toast('📧 Password reset email sent to ' + email); }catch(e){ toast(e.message); } }; }
+  if(q('syncGo')) q('syncGo').onclick = () => syncNow();
+  if(q('signOut')) q('signOut').onclick = async () => { if(await confirmBox('Sign out?', 'Your data stays on this phone. Sign in again any time to resume syncing.', 'Sign out', false)){ D.account = null; saveRaw(); setSync('off'); render(); toast('Signed out'); } };
+}
+$('#syncBtn').onclick = () => { tab='settings'; render(); scrollTo(0,0); };
 $('#fileIn').onchange = e => { const f=e.target.files[0]; if(!f) return; const r=new FileReader(); r.onload=()=>importData(r.result); r.readAsText(f); e.target.value=''; };
 document.querySelectorAll('nav button').forEach(b=>b.onclick=()=>{ tab=b.dataset.tab; render(); scrollTo(0,0); });
 $('#fab').onclick = () => txForm(null);
@@ -703,6 +913,7 @@ $('#main').addEventListener('touchend',e=>{ if(sx===null) return; const dx=e.cha
 
 runRecurring();
 render();
+if(D.account){ setSync('ok'); scheduleSync(300); }
 // iPhone / web: work offline and keep data safe from cleanup
 if(!HAS_NATIVE && !IOS_NATIVE && location.protocol.startsWith('http')){
   if('serviceWorker' in navigator) navigator.serviceWorker.register('sw.js').catch(()=>{});
