@@ -1,0 +1,43 @@
+name: Build iPhone app
+
+on:
+  push:
+    branches: [ios-build]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build the app (unsigned - Sideloadly/AltStore signs it with your Apple ID)
+        working-directory: ios/MyBudget
+        run: |
+          xcodebuild -version
+          xcodebuild -project MyBudget.xcodeproj -target MyBudget -configuration Release \
+            -sdk iphoneos CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY="" build
+
+      - name: Package MyBudget.ipa
+        run: |
+          mkdir Payload
+          cp -R ios/MyBudget/build/Release-iphoneos/MyBudget.app Payload/
+          zip -qry MyBudget.ipa Payload
+          ls -la MyBudget.ipa
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: MyBudget-ipa
+          path: MyBudget.ipa
+
+      - name: Publish download link
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete my-budget-ios --yes --cleanup-tag || true
+          gh release create my-budget-ios MyBudget.ipa --target "${{ github.sha }}" \
+            --title "My Budget for iPhone" \
+            --notes "Install MyBudget.ipa with Sideloadly (sideloadly.io) or AltStore using your Apple ID."

@@ -1,0 +1,23 @@
+MY BUDGET - install on your iPhone with Xcode
+=============================================
+
+1. Unzip this folder and double-click  MyBudget.xcodeproj  (opens in Xcode).
+2. Xcode > Settings > Accounts > "+" > sign in with your Apple ID (free is fine).
+3. In the left sidebar click the blue "MyBudget" project, then the "MyBudget" target,
+   open the "Signing & Capabilities" tab and pick your name under "Team".
+   If it says the bundle identifier is not available, change
+   com.hussam9.mybudget  to something unique, e.g.  com.hussam9.mybudget2
+4. Plug your iPhone into the Mac with a cable, unlock it, tap "Trust".
+5. At the top of Xcode choose your iPhone as the run destination, then press Run (the play button).
+6. First time only, on the iPhone:
+   - Settings > Privacy & Security > Developer Mode > On (the phone restarts)
+   - Settings > General > VPN & Device Management > your Apple ID > Trust
+   Then press Run again in Xcode.
+
+Notes
+- With a FREE Apple ID the app stops opening after 7 days. Just connect the phone
+  and press Run in Xcode again - your data is kept.
+  A paid Apple Developer account ($99/year) makes it last a year.
+- Your data is stored on the phone (Files app > On My iPhone > My Budget > budget.json)
+  and is included in your iPhone / iCloud backups.
+- Settings > Save backup in the app opens the Share menu (Save to Files, WhatsApp, AirDrop...).
